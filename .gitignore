@@ -1,0 +1,8 @@
+.env
+.venv/
+*.pdf
+*.yaml
+*.json
+*.md
+!README.md
+ocr_images/
