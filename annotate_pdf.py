@@ -1,10 +1,18 @@
 import json
+import os
+import sys
+
 import fitz  # PyMuPDF
 
-PDF_PATH = "./1000759706 SSGA - SCB - CSA - EXECUTED - ANON (CLEAN).pdf"
-OCR_PATH = "./ocr_output.json"
-OUTPUT_PDF = "./ocr_annotated.pdf"
-OUTPUT_MD = "./ocr_full_text.md"
+if len(sys.argv) < 2:
+    print("Usage: python annotate_pdf.py <path_to_pdf>")
+    sys.exit(1)
+
+PDF_PATH = sys.argv[1]
+doc_dir = os.path.dirname(os.path.abspath(PDF_PATH))
+OCR_PATH = os.path.join(doc_dir, "ocr_output.json")
+OUTPUT_PDF = os.path.join(doc_dir, "ocr_annotated.pdf")
+OUTPUT_MD = os.path.join(doc_dir, "ocr_full_text.md")
 CONFIDENCE_THRESHOLD = 0.9
 
 # Block type -> color (RGB 0-1)
@@ -132,6 +140,22 @@ for ocr_page in ocr_data["pages"]:
                     fontsize=6,
                     color=(1.0, 0.0, 0.0),
                 )
+
+    # --- Draw pass2 signature blocks (already in PDF-point coordinates) ---
+    pass2_sigs = ocr_page.get("pass2_signatures") or []
+    for sig in pass2_sigs:
+        rect = fitz.Rect(sig["top_left_x"], sig["top_left_y"],
+                         sig["bottom_right_x"], sig["bottom_right_y"])
+        color = BLOCK_COLORS["signature"]
+        annot = page.add_rect_annot(rect)
+        annot.set_colors(stroke=color)
+        annot.set_border(width=1.5, dashes=[2, 2])
+        annot.set_opacity(0.8)
+        annot.update()
+        label_pt = fitz.Point(rect.x0 + 1, rect.y0 - 1)
+        if label_pt.y < 5:
+            label_pt = fitz.Point(rect.x0 + 1, rect.y1 + 7)
+        page.insert_text(label_pt, "signature (pass2)", fontsize=5, color=color)
 
     # --- Collect markdown ---
     markdown_parts.append(f"<!-- Page {page_idx + 1} -->\n\n{ocr_page['markdown']}")

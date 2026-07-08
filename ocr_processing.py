@@ -1,7 +1,9 @@
 import base64
 import json
 import os
+import sys
 
+import fitz
 from dotenv import load_dotenv
 from mistralai.client import Mistral
 
@@ -52,7 +54,12 @@ def encode_file(file_path):
         return base64.b64encode(pdf_file.read()).decode("utf-8")
 
 
-file_path = "./1000759706 SSGA - SCB - CSA - EXECUTED - ANON (CLEAN).pdf"
+if len(sys.argv) < 2:
+    print("Usage: python ocr_processing.py <path_to_pdf>")
+    sys.exit(1)
+
+file_path = sys.argv[1]
+doc_dir = os.path.dirname(os.path.abspath(file_path))
 base64_file = encode_file(file_path)
 
 # --- OCR with confidence scores, blocks, and classification ---
@@ -82,7 +89,7 @@ output = {
     "pages": [],
 }
 
-images_dir = "./ocr_images"
+images_dir = os.path.join(doc_dir, "ocr_images")
 os.makedirs(images_dir, exist_ok=True)
 
 for page in ocr_response.pages:
@@ -168,7 +175,110 @@ for page in ocr_response.pages:
 
     output["pages"].append(page_data)
 
-output_path = "./ocr_output.json"
+tables_dir = os.path.join(doc_dir, "ocr_tables")
+os.makedirs(tables_dir, exist_ok=True)
+table_count = 0
+for page_data in output["pages"]:
+    for tbl in page_data["tables"]:
+        table_count += 1
+        filename = f"page{page_data['index']}_table{table_count}.html"
+        table_path = os.path.join(tables_dir, filename)
+        with open(table_path, "w") as f:
+            f.write(tbl["content"])
+
+# --- Extract signature images ---
+# Step 1: OCR signature blocks from full-page scan (precise bounding boxes)
+# Step 2: Re-OCR overlapping page halves to find signatures the full-page scan missed
+
+signatures_dir = os.path.join(doc_dir, "ocr_signatures")
+os.makedirs(signatures_dir, exist_ok=True)
+pdf_doc = fitz.open(file_path)
+sig_count = 0
+
+for page_data in output["pages"]:
+    dims = page_data["dimensions"]
+    if not dims:
+        continue
+    pdf_page = pdf_doc[page_data["index"]]
+    page_idx = page_data["index"]
+    blocks = page_data.get("blocks") or []
+    sx = pdf_page.rect.width / dims["width"]
+    sy = pdf_page.rect.height / dims["height"]
+
+    # --- Step 1: Extract OCR-detected signature blocks ---
+    sig_rects = []
+    pass2_signatures = []
+    for block in blocks:
+        if block["type"] == "signature":
+            sig_count += 1
+            x0 = block["top_left_x"] * sx
+            y0 = block["top_left_y"] * sy
+            x1 = block["bottom_right_x"] * sx
+            y1 = block["bottom_right_y"] * sy
+            clip = fitz.Rect(x0, y0, x1, y1)
+            sig_rects.append(clip)
+            pix = pdf_page.get_pixmap(clip=clip, dpi=300)
+            sig_filename = f"page{page_idx}_signature{sig_count}.png"
+            pix.save(os.path.join(signatures_dir, sig_filename))
+            print(f"  Page {page_idx} [OCR]: {block['content'][:60]} -> {sig_filename}")
+
+    # --- Step 2: Re-OCR overlapping halves to find missed signatures ---
+    pw, ph = pdf_page.rect.width, pdf_page.rect.height
+    regions = [
+        fitz.Rect(0, 0, pw, ph * 0.6),        # top 60%
+        fitz.Rect(0, ph * 0.4, pw, ph),        # bottom 60%
+    ]
+    for region in regions:
+        region_pix = pdf_page.get_pixmap(clip=region, dpi=200)
+        region_b64 = base64.b64encode(region_pix.tobytes("png")).decode("utf-8")
+        try:
+            region_ocr = client.ocr.process(
+                model="mistral-ocr-4-0",
+                document={
+                    "type": "document_url",
+                    "document_url": f"data:image/png;base64,{region_b64}",
+                },
+                include_blocks=True,
+            )
+            for rpage in region_ocr.pages:
+                for rblock in (rpage.blocks or []):
+                    if rblock.type != "signature":
+                        continue
+                    rdims = rpage.dimensions
+                    if not rdims:
+                        continue
+                    rsx = region.width / rdims.width
+                    rsy = region.height / rdims.height
+                    bx0 = region.x0 + rblock.top_left_x * rsx
+                    by0 = region.y0 + rblock.top_left_y * rsy
+                    bx1 = region.x0 + rblock.bottom_right_x * rsx
+                    by1 = region.y0 + rblock.bottom_right_y * rsy
+                    sig_rect = fitz.Rect(bx0, by0, bx1, by1)
+                    # Skip if overlaps with an already-captured signature
+                    if any(sig_rect.intersects(r) for r in sig_rects):
+                        continue
+                    sig_rects.append(sig_rect)
+                    sig_count += 1
+                    hires_pix = pdf_page.get_pixmap(clip=sig_rect, dpi=300)
+                    sig_filename = f"page{page_idx}_signature{sig_count}_pass2.png"
+                    hires_pix.save(os.path.join(signatures_dir, sig_filename))
+                    # Store in PDF-point coordinates for annotation
+                    pass2_signatures.append({
+                        "type": "signature",
+                        "content": rblock.content or "",
+                        "top_left_x": float(sig_rect.x0),
+                        "top_left_y": float(sig_rect.y0),
+                        "bottom_right_x": float(sig_rect.x1),
+                        "bottom_right_y": float(sig_rect.y1),
+                    })
+                    print(f"  Page {page_idx} [pass2]: {rblock.content[:60]} -> {sig_filename}")
+        except Exception as e:
+            print(f"  Page {page_idx} [pass2]: region OCR failed: {e}")
+    page_data["pass2_signatures"] = pass2_signatures
+
+pdf_doc.close()
+
+output_path = os.path.join(doc_dir, "ocr_output.json")
 with open(output_path, "w") as f:
     json.dump(output, f, indent=2, default=str)
 
@@ -199,4 +309,5 @@ for page_data in output["pages"]:
     print(f"Page {page_data['index']}: {', '.join(parts)}")
 
 print(f"\nTotal images saved to {images_dir}: {total_images}")
-print(f"Total tables: {total_tables}")
+print(f"Total tables saved to {tables_dir}: {total_tables}")
+print(f"Total signatures saved to {signatures_dir}: {sig_count}")

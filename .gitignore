@@ -5,4 +5,7 @@
 *.json
 *.md
 !README.md
+.DS_Store
+document_1/
+document_2/
 ocr_images/
